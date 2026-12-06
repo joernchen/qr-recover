@@ -97,18 +97,15 @@ def _check_qrencode_match(version: int, ecc: str, matrix: np.ndarray, payload_te
             check=True,
         )
         p2 = subprocess.run(
-            ["magick", "png:-", "-colorspace", "Gray", "-depth", "8", "pgm:-"],
+            ["magick", "png:-", "-strip", "-colorspace", "Gray", "-depth", "8", "pgm:-"],
             input=p.stdout,
             capture_output=True,
             check=True,
         )
     except Exception:
         return None
-    m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", p2.stdout)
-    if not m:
-        return None
-    wq, hq, maxv = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    arr = np.frombuffer(p2.stdout[m.end() :], dtype=np.uint8).reshape(hq, wq)
+    wq, hq, maxv, off = vision.parse_pnm_header(p2.stdout, b"P5")
+    arr = np.frombuffer(p2.stdout[off:], dtype=np.uint8).reshape(hq, wq)
     qmat = (arr[2::4, 2::4] < (maxv / 2.0)).astype(int)
     if qmat.shape != matrix.shape:
         return False

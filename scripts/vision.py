@@ -8,32 +8,52 @@ import numpy as np
 import qr_spec
 
 
+def parse_pnm_header(buf: bytes, magic: bytes) -> Tuple[int, int, int, int]:
+    """Parse binary Netpbm (P5/P6) header, skipping `#` comment lines, returning (w, h, maxv, offset)."""
+    n = len(buf)
+    i = 0
+    tokens: List[bytes] = []
+    while len(tokens) < 4 and i < n:
+        ch = buf[i : i + 1]
+        if ch == b"#":
+            nl = buf.find(b"\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+        elif ch in (b" ", b"\t", b"\r", b"\n"):
+            i += 1
+        else:
+            j = i
+            while j < n and buf[j : j + 1] not in (b" ", b"\t", b"\r", b"\n", b"#"):
+                j += 1
+            tokens.append(buf[i:j])
+            i = j
+    if len(tokens) != 4 or tokens[0] != magic or i >= n or buf[i : i + 1] not in (b" ", b"\t", b"\r", b"\n"):
+        raise ValueError(f"Failed to parse {magic.decode('ascii', 'replace')} header")
+    # Netpbm spec: exactly one whitespace byte separates maxv from raw pixel raster
+    return int(tokens[1]), int(tokens[2]), int(tokens[3]), i + 1
+
+
 def load_grayscale(path: str) -> np.ndarray:
     """Load an image as float64 grayscale (H, W) in [0, 255] via ImageMagick."""
     p = subprocess.run(
-        ["magick", path, "-colorspace", "Gray", "-depth", "8", "pgm:-"],
+        ["magick", path, "-strip", "-colorspace", "Gray", "-depth", "8", "pgm:-"],
         capture_output=True,
         check=True,
     )
-    m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", p.stdout)
-    if not m:
-        raise ValueError(f"Failed to parse PGM header from {path}")
-    w, h = int(m.group(1)), int(m.group(2))
-    return np.frombuffer(p.stdout[m.end() :], dtype=np.uint8).reshape(h, w).astype(np.float64)
+    w, h, _, off = parse_pnm_header(p.stdout, b"P5")
+    return np.frombuffer(p.stdout[off:], dtype=np.uint8).reshape(h, w).astype(np.float64)
 
 
 def load_rgb(path: str) -> np.ndarray:
     """Load an image as uint8 sRGB (H, W, 3) via ImageMagick."""
     p = subprocess.run(
-        ["magick", path, "-colorspace", "sRGB", "-depth", "8", "ppm:-"],
+        ["magick", path, "-strip", "-colorspace", "sRGB", "-depth", "8", "ppm:-"],
         capture_output=True,
         check=True,
     )
-    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", p.stdout)
-    if not m:
-        raise ValueError(f"Failed to parse PPM header from {path}")
-    w, h = int(m.group(1)), int(m.group(2))
-    return np.frombuffer(p.stdout[m.end() :], dtype=np.uint8).reshape(h, w, 3)
+    w, h, _, off = parse_pnm_header(p.stdout, b"P6")
+    return np.frombuffer(p.stdout[off:], dtype=np.uint8).reshape(h, w, 3)
 
 
 def _dilate_mask(mask: np.ndarray, r: int) -> np.ndarray:

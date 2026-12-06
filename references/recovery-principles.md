@@ -10,7 +10,9 @@ Every QR symbol (ISO/IEC 18004, Versions `V = 1..40`, grid size `N = 4V + 17`) s
   - Even if one finder or quadrant is completely destroyed, intact bits from the other copy + minimum Hamming distance over all 32 valid format codewords uniquely identify `(ECC, Mask)` in most partial-redaction cases.
 - **Data & EC Modules**: Zig-zag 2-column snaking upward/downward from `(N-1, N-1)` skipping fixed patterns, XORed with the mask predicate `M(r, c)`, then interleaved across `B = B1 + B2` Reed–Solomon blocks into logical order.
 
-**Perspective & Lighting Rule**: Always fit an `8`-DOF projective homography `H` mapping module coordinates to pixel coordinates using at least 4 landmarks (`TL, TR, BL` finder centers plus bottom-right `AL` center, or refined sharp fixed-pattern optimization). For tilted camera photos with uneven shadows/vignetting, normalize by subtracting a local sliding-window mean (`rad ≈ 2.2 × module_pitch`) before sampling module centers; global thresholding frequently misclassifies dark-corner white modules or glare-washed black modules.
+**Perspective, Curvature & Lighting Rule**: Always fit an `8`-DOF projective homography `H` mapping module coordinates to pixel coordinates using at least 4 landmarks (`TL, TR, BL` finder centers plus bottom-right `AL` center, or refined sharp fixed-pattern optimization). Two critical real-world failure modes:
+- **Curved / bowed paper receipts** (with occluded `AL`): if the bottom edge widens relative to the top, extrapolating `BR` with a planar homography introduces a projective $h_{21}$ term that shifts `col 6` timing dots vertically. Switch to a **4-corner bilinear warp** $P(u, v) = (1-u)(1-v)P_{00} + u(1-v)P_{10} + (1-u)v P_{01} + u v P_{11}$ (keeping left-edge vertical spacing linear while widening `BR`) and drop modules within `|val - thr| < margin` (`20–30` gray levels) near bowed edges so RS parity resolves them cleanly.
+- **Uneven lighting & cast shadows**: global thresholding misclassifies shaded white modules and glare-washed black modules. Fit a planar threshold surface `thr(x, y) = 0.5 * (w_plane(x, y) + b_plane(x, y))` across fixed modules for smooth shading, or use small-window (`3×3` module) local min/max contrast (`local_w - local_b >= 65`) inside cast shadows while excluding the steep shadow-rim transition band.
 
 ## 2. GF(2) Linear System & The Erasure Bound
 
@@ -27,15 +29,19 @@ By rank–nullity:
 - If $\operatorname{rank}(H_U) = U$ (`K_free = 0`), Gaussian elimination over $GF(2)$ yields the **unique** solution purely algebraically—even with zero signal inside the redacted box.
 - If `K_free = U - rank(H_U) > 0`, the valid RS codewords form an affine subspace:
   $$x_U = y_{\text{const}} \oplus G^T z, \quad z \in \{0,1\}^{K_{\text{free}}}$$
-  Every vector $z$ produces a QR code with **zero Reed–Solomon syndrome errors**. When $K_{\text{free}} > 0$, you must supply extra linear equations (structural priors) and/or rank $z$ via an accurate physical side-channel objective inside the occlusion.
+  Every vector $z$ produces a QR code with **zero Reed–Solomon syndrome errors**. When $K_{\text{free}} > 0$, you must supply extra linear equations (structural priors), decompose per RS block, and/or rank $z$ via an accurate physical or cryptographic side-channel objective.
+
+### Per-Block RS Decomposition & Echelon Byte-Pruned DFS
+In multi-block QR symbols (e.g., V6-H has 4 interleaved `(43, 15, 28)` RS blocks), $H_{\text{rs}}$ is strictly block-diagonal over each block's `(data + EC)` bits. Even when global `K_free` is huge (e.g. `82` bits across all 4 blocks), solving each block independently often reveals `K_free = 0` on one block (fixing a suffix/checksum directly) and `K_free = 12..32` on others. Putting a block's data-projected generator matrix $G_{\text{data}}$ into left-to-right RREF over segment bits guarantees that once the search crosses bit `p_{d+1}`, all earlier character bytes are finalized—allowing immediate charset pruning (e.g., Base58 survival `58/128 ≈ 0.453` per byte) to collapse `2^32` branches in milliseconds.
 
 ## 3. Structural Bitstream Priors (and Common Pitfalls)
 
 1. **Header (`Mode + CCI`)**: Byte mode (`0100`) uses an 8-bit count in V1–V9 (16-bit in V10+). Even partial header bits often lock exact payload length (`len <= data_cw - 2`).
 2. **ASCII `MSB = 0`**: Every ASCII Byte-segment character (`0x20..0x7E`) forces bit 7 = `0`, injecting `1` linear $GF(2)$ equation per unknown ASCII byte. Disable with `--no-ascii-msb` if UTF-8 bytes `>= 0x80` may occur.
 3. **Prefixes, Suffixes & Charsets**:
-   - Known protocol/domain hints (`http://`, `https://`, `flag{...}`, partial readable bytes around a box) add `8` equations per fixed byte.
-   - Restricted charsets (`hex`: `0x20` bit `= 1`; `digits`: bits `[6,5,4] = [0,1,1]`) inject linear parity equations *before* enumeration.
+   - Known protocol/domain hints (`http://`, `https://`, `bitcoin:<addr>`, `flag{...}`, partial readable bytes around a box) add `8` equations per fixed byte. Note that bare Bitcoin P2PKH addresses (`34` chars) fit in V3-L (`55` data CWs) or V4-H (`36` data CWs), whereas `bitcoin:<addr>` URIs (`42` chars) fill V3-L (`44` data CWs before `0xEC/0x11` tail).
+   - Restricted charsets (`hex`: `0x20` bit `= 1`; `digits`: bits `[6,5,4] = [0,1,1]`; `base58`: excludes `0, O, I, l` and non-alphanumeric bytes) inject linear parity equations or prune echelon DFS mid-search.
+   - **Bitcoin WIF Private Keys**: Uncompressed WIF (`51` chars, `BYTE` 51) always begins with `'5'` and its second character is restricted to `'H'`, `'J'`, or `'K'` (`0x80 || 32-byte key || 4-byte double-SHA256 checksum`); compressed WIF (`52` chars) begins with `'K'` or `'L'` (`0x80 || 32-byte key || 0x01 || 4-byte checksum`). The embedded 32-bit `SHA256(SHA256(...))` checksum plus any paired `secp256k1` P2PKH address provides a `32 + 160`-bit cryptographic oracle over surviving RS/Base58 candidates.
 4. **Terminator & Padding (`0xEC, 0x11`) Pitfall**:
    - Standard encoding appends a `0000` terminator (0–4+ zero-pad bits to byte boundary), then alternates `0xEC` and `0x11` to capacity.
    - **Never blindly lock `pad_from` directly at the end of a Byte segment without checking `pad_scan`!** Encoders frequently optimize short trailing numeric IDs (e.g., `?id=49158`) by switching from `BYTE (0100)` to a `NUMERIC (0001)` or `ALPHANUMERIC (0010)` segment before the terminator. Inspect visible trailing codewords first (`pad_scan`) and only start `0xEC/0x11` where `0xEC/0x11` actually begins.

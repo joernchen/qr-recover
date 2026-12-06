@@ -107,6 +107,7 @@ CHARSET_BYTES = {
     "HEX": b"0123456789ABCDEF",
     "digits": b"0123456789",
     "alnum": b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:",
+    "base58": b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
     "ascii": bytes(range(32, 127)),
 }
 
@@ -418,12 +419,13 @@ def solve_qr(
     if K_free == 0:
         sol_vectors.append((0.0, 0.0, 0.0, y_const))
     elif mosaic is None:
-        if K_free > 23:
+        has_charset = bool(charset and charset in CHARSET_BYTES and seg_cnt > 0 and end_k > start_k)
+        max_k = 32 if has_charset else 18
+        if K_free > max_k:
             raise ValueError(
-                f"Non-mosaic redaction has K_free={K_free} > 23; add --prefix / --suffix / --charset / --pad-from."
+                f"Non-mosaic redaction has K_free={K_free} > {max_k}; add --prefix / --suffix / --charset / --pad-from."
             )
-        # Fast vectorized enumeration with optional charset byte-filter
-        if charset and charset in CHARSET_BYTES and seg_cnt > 0 and end_k > start_k:
+        if has_charset:
             n_ch = end_k - start_k
             hdr_bits = 4 + (8 if version <= 9 else 16)
             mb_fn = qr_spec.MASK_FUNCS[mask_id]
@@ -452,44 +454,130 @@ def solve_qr(
             for b in CHARSET_BYTES[charset]:
                 lut[b] = True
 
-            k_lo = min(K_free, 10)
-            k_hi = K_free - k_lo
-            lo_masks = np.zeros((1 << k_lo, n_ch), dtype=np.uint8)
-            for i in range(1 << k_lo):
-                v = base_bytes.copy()
-                for b in range(k_lo):
-                    if (i >> b) & 1:
-                        v ^= G_bytes[b]
-                lo_masks[i] = v
+            if K_free <= 20:
+                k_lo = min(K_free, 10)
+                k_hi = K_free - k_lo
+                lo_masks = np.zeros((1 << k_lo, n_ch), dtype=np.uint8)
+                for i in range(1 << k_lo):
+                    v = base_bytes.copy()
+                    for b in range(k_lo):
+                        if (i >> b) & 1:
+                            v ^= G_bytes[b]
+                    lo_masks[i] = v
 
-            hi_masks = np.zeros((1 << k_hi, n_ch), dtype=np.uint8)
-            for i in range(1 << k_hi):
-                v = np.zeros(n_ch, dtype=np.uint8)
-                for b in range(k_hi):
-                    if (i >> b) & 1:
-                        v ^= G_bytes[k_lo + b]
-                hi_masks[i] = v
+                hi_masks = np.zeros((1 << k_hi, n_ch), dtype=np.uint8)
+                for i in range(1 << k_hi):
+                    v = np.zeros(n_ch, dtype=np.uint8)
+                    for b in range(k_hi):
+                        if (i >> b) & 1:
+                            v ^= G_bytes[k_lo + b]
+                    hi_masks[i] = v
 
-            for hi_i in range(1 << k_hi):
-                cand = lo_masks ^ hi_masks[hi_i]
-                ok = np.all(lut[cand], axis=1)
-                if np.any(ok):
-                    for lo_i in np.where(ok)[0]:
-                        z_mask = (hi_i << k_lo) | int(lo_i)
-                        y = y_const.copy()
-                        for b in range(K_free):
-                            if (z_mask >> b) & 1:
-                                y ^= G_basis[b]
-                        sol_vectors.append((0.0, 0.0, 0.0, y))
-                        if len(sol_vectors) >= 128:
+                for hi_i in range(1 << k_hi):
+                    cand = lo_masks ^ hi_masks[hi_i]
+                    ok = np.all(lut[cand], axis=1)
+                    if np.any(ok):
+                        for lo_i in np.where(ok)[0]:
+                            z_mask = (hi_i << k_lo) | int(lo_i)
+                            y = y_const.copy()
+                            for b in range(K_free):
+                                if (z_mask >> b) & 1:
+                                    y ^= G_basis[b]
+                            sol_vectors.append((0.0, 0.0, 0.0, y))
+                            if len(sol_vectors) >= 128:
+                                break
+                    if len(sol_vectors) >= 128:
+                        break
+            else:
+                # Echelon-ordered byte-pruned DFS over segment bits for K_free up to 32
+                n_bits = n_ch * 8
+                G_bits = np.unpackbits(G_bytes, axis=1)
+                G_full = G_basis.copy()
+                rk_e = 0
+                piv_bits: List[int] = []
+                for col in range(n_bits):
+                    pv = -1
+                    for rr in range(rk_e, K_free):
+                        if G_bits[rr, col]:
+                            pv = rr
                             break
-                if len(sol_vectors) >= 128:
-                    break
+                    if pv == -1:
+                        continue
+                    if pv != rk_e:
+                        G_bits[[rk_e, pv]] = G_bits[[pv, rk_e]]
+                        G_full[[rk_e, pv]] = G_full[[pv, rk_e]]
+                    for rr in range(K_free):
+                        if rr != rk_e and G_bits[rr, col]:
+                            G_bits[rr] ^= G_bits[rk_e]
+                            G_full[rr] ^= G_full[rk_e]
+                    piv_bits.append(col)
+                    rk_e += 1
+                if K_free - rk_e > 6:
+                    raise ValueError(
+                        f"Non-mosaic redaction leaves {K_free - rk_e} free bits outside constrained segment; add --pad-from / --prefix / --suffix."
+                    )
+
+                def _bits_to_int(arr: np.ndarray) -> int:
+                    val = 0
+                    for idx_b, bit_v in enumerate(arr):
+                        if bit_v:
+                            val |= 1 << idx_b
+                    return val
+
+                base_bits = np.unpackbits(base_bytes)
+                base_int = _bits_to_int(base_bits)
+                g_ints = [_bits_to_int(G_bits[i]) for i in range(rk_e)]
+                lut_list = lut.tolist()
+
+                def _byte_at(cur_int: int, j_byte: int) -> int:
+                    s = 8 * j_byte
+                    val = 0
+                    for bo in range(8):
+                        val = (val << 1) | ((cur_int >> (s + bo)) & 1)
+                    return val
+
+                # Precompute which byte indices j are finalized at each depth d
+                fin_bytes: List[List[int]] = []
+                for d in range(rk_e):
+                    p_cur = piv_bits[d]
+                    p_nxt = piv_bits[d + 1] if d + 1 < rk_e else n_bits
+                    fin_bytes.append([j for j in range(n_ch) if p_cur <= 8 * j + 7 < p_nxt])
+
+                def _dfs(d: int, cur_int: int, y_cur: np.ndarray) -> None:
+                    if len(sol_vectors) >= 128:
+                        return
+                    if d == rk_e:
+                        for j in range(n_ch):
+                            if not lut_list[_byte_at(cur_int, j)]:
+                                return
+                        tail_k = K_free - rk_e
+                        for t_mask in range(1 << tail_k):
+                            yt = y_cur.copy()
+                            for tb in range(tail_k):
+                                if (t_mask >> tb) & 1:
+                                    yt ^= G_full[rk_e + tb]
+                            sol_vectors.append((0.0, 0.0, 0.0, yt))
+                            if len(sol_vectors) >= 128:
+                                return
+                        return
+                    for choice in (0, 1):
+                        nxt_int = cur_int ^ g_ints[d] if choice else cur_int
+                        ok = True
+                        for j in fin_bytes[d]:
+                            if not lut_list[_byte_at(nxt_int, j)]:
+                                ok = False
+                                break
+                        if ok:
+                            nxt_y = (y_cur ^ G_full[d]) if choice else y_cur
+                            _dfs(d + 1, nxt_int, nxt_y)
+                            if len(sol_vectors) >= 128:
+                                return
+
+                # Verify bytes finalized before first pivot
+                p0 = piv_bits[0] if rk_e > 0 else n_bits
+                if all(lut_list[_byte_at(base_int, j)] for j in range(n_ch) if 8 * j + 7 < p0):
+                    _dfs(0, base_int, y_const)
         else:
-            if K_free > 18:
-                raise ValueError(
-                    f"Non-mosaic redaction without --charset has K_free={K_free} > 18; add --prefix / --suffix / --charset / --pad-from."
-                )
             for mask in range(1 << K_free):
                 y = y_const.copy()
                 for k in range(K_free):

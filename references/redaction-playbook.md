@@ -40,6 +40,7 @@ Different redaction tools destroy fundamentally different amounts of physical in
 ### Defeat Technique
 1. **Colored Overlay Masking**:
    - Auto-detect non-gray ink via HSV saturation (`S > 0.25`) or RGB channel spread (`max-min`), and **dilate by 2–4 px** to cover anti-aliased sticker halos (`detect_color_overlay_mask`).
+   - **Bright Sticker-Edge PSF Halo**: White or holographic security stickers (`I ≈ 240–255`) bleed `+20..30` gray levels onto immediately adjacent dark modules (`r`/`c` within `1–2 px` of the sticker rim). Using the global metal/paper threshold on that adjacent ring misclassifies dark `1` modules as `0`s—either raise the threshold locally along the rim or exclude border modules within `1.5 px` of the sticker until all visible fixed patterns reach `100%`.
    - **False-positive check**: Warm indoor paper photos can have subtle chroma tint—pass `--no-color-overlay` if no colored graphic actually covers the QR code.
 2. **Achromatic / Logo Cutouts**:
    - White cutouts or monochrome logos lack saturation. Detect them via **near-zero local gradient energy** (`max(|∇I|) < thr`) across contiguous multi-module patches, and exclude both the cutout and its blurred text border before running `build_gf2_system`.
@@ -68,3 +69,35 @@ Different redaction tools destroy fundamentally different amounts of physical in
 ## 5. Multi-Frame / Cropped Low-Res Photos
 
 - Multiple screenshots, tilted video frames, or cropped corners can each cover different parts of a QR code. Pass `--extra-image <frame2>` (or intersect decoded `mod_raw` grids in canonical `(r, c)` coordinates) to drop `U` below `8 * M_ec` and verify `0` cross-frame conflicts.
+
+---
+
+## 6. Asymmetric Marker Scribbles (Z-Channel Occlusion)
+
+**Why it fails as a redaction**: Dark pen or marker strokes over white paper can only turn light `0` modules dark (`0 -> 1`); they can **never** turn an underlying dark `1` module light.
+
+### Defeat Technique
+1. **Keep all light modules globally**: Every unshadowed light module (`val > thr_light`) is a guaranteed hard `0` everywhere in the matrix—even between narrow scribble loops.
+2. **Mask only dark marker cores + halo**: Identify marker strokes (typically darker than printed toner, e.g. `val < 27`, or contiguous diagonal stroke clusters) and set only `(marker_core ∪ 1-module halo) & (val <= thr_light)` to `-1` unknown. Because half of all modules under a scribble remain `0` or sit outside the stroke, `U` typically drops well below `8 * M_ec` (`K_free = 0`).
+
+---
+
+## 7. Physical 3D Objects, Cast Shadows, & Curved Paper Receipts
+
+**Common pitfalls**:
+- **Foreground object vs cast shadow**: A metallic coin or finger completely occludes pixels underneath (`R - B > 20` on gold/bronze coins over neutral paper, or explicit circle/polygon mask), whereas its **cast shadow** on the paper only attenuates illumination while preserving printed QR contrast (`dark ≈ 10..70`, `shaded paper ≈ 140..190`).
+- **Shadow-rim false bits**: A wide sliding-window threshold spanning the shadow rim mixes `230` (bright paper) with `90` (shaded white paper), flipping shadowed `0`s into false `1`s. Use a tight `3×3`-module local `(min, max)` threshold requiring `(local_w - local_b) >= 65` and `|val - local_thr| >= 25`, or conservatively expand the rim exclusion radius until `inconsistent = False`.
+- **Curved / bowed paper**: When an alignment pattern (`AL`) is occluded and the receipt widens/curls at the bottom, extrapolating `BR` with a planar homography distorts `col 6` timing dots vertically. Use a 4-corner bilinear warp with planar illumination `thr(x, y)` and `|val - thr| >= 25..30` margin exclusion.
+- **Quiet-zone blur on outer columns**: Low-resolution photos (`~3.5–4 px/module`) often brighten outer-edge `col N-1` dark modules toward the threshold; mark an uncertain outer column `-1` and let RS parity solve it (`K_free = 0`).
+
+---
+
+## 8. Paired-QR Cryptographic Cross-Verification (Crypto Wallets)
+
+**How an unredacted paired QR helps decode a redacted one**:
+1. **Shared encoder priors**: Paper/steel wallets typically generate both QR codes with the same encoder settings (identical `ECC` level, often identical `mask_id`, `BYTE` mode, and physical module pitch/perspective on the same substrate).
+2. **Cryptographic oracle & collision breaking**:
+   - When a redacted private-key QR (e.g., obscured by a tamper-evident hologram or coin) leaves `K_free > 0` across RS blocks, per-block echelon Base58 DFS + 32-bit WIF `SHA256(SHA256(...))` checksum filtering narrows billions of GF(2) solutions to `~1` candidate.
+   - Deriving the `secp256k1` P2PKH address (`Base58Check(0x00 || RIPEMD160(SHA256(PubKey)))`, uncompressed for `5...` WIFs, compressed for `K.../L...` WIFs) against the unredacted public-address QR breaks any 32-bit checksum collision and proves exact recovery (`2^-160` false-positive rate).
+   - Conversely, if the private-key QR is unredacted and the address QR is heavily obscured (`V3-L`, `K_free` large), deriving the address fixes the plaintext (`addr` or `bitcoin:<addr>`) and lets you verify `0` diffs against the visible address QR modules.
+3. **Text-only redactions remain hard**: If the private key appears *only* as redacted text (no private-key QR on the receipt) with `m` middle Base58 characters hidden (e.g. `m = 12`), the search space is `58^m / 2^32` (`~3.3 × 10^11` elliptic-curve multiplications for `m = 12`), which is not solvable by RS algebra.
